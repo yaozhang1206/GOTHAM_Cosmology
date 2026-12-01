@@ -106,9 +106,19 @@ python plot/plot_validation_pkqk_full_vs_pkqkwst_box.py --row2 fullrange
 python plot/errorbar_pkqk_wst_restricted_range.py
 ```
 
+Fig. 7 row 1 is validated on all 1000 test catalogues (100 simulations × 10
+HOD draws): the row-1 ensemble evaluated with no parameter cut, saved in
+`validation_{quijote,mock}_box_Om0-1_s80-1/` of its run directory. Row 2 uses
+its own `validation_{quijote,mock}/` (560 catalogues, 56 simulations). The
+coverage and TARP bands are bootstrap intervals over test *simulations*: each
+resample draws simulations with replacement and keeps all ten of their
+catalogues together (`--boot_unit simulation`, the default;
+`--boot_unit catalogue` resamples individual catalogues instead).
+
 Fig. 8 also needs the full-range P_ℓ (k_max = 0.3–0.6) and P_ℓ+Q₀ ensembles
 evaluated on the box test set (`validation_quijote_box_Om0.15-0.45_s80.65-0.95/`
-in those run directories); that evaluation code is not in this repo.
+in those run directories). The code for these ensemble re-evaluations
+(`eval_fullrange_ensemble_on_boxes.py`) is not in this repo.
 
 ## Data files
 

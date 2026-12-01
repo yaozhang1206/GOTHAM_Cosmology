@@ -10,10 +10,10 @@ cosmological parameter ranges:
                       (all_test/ilias_runs/qk_kmax0.6_wstgrid256_avgangles_
                        noise0.0_Om0.15-0.45_s80.65-0.95)
 
-Each row uses that run's own top-level validation_quijote (blue, "Quijote")
-and validation_mock (red, "Emulator") directories -- NOT the
-validation_*_box_* sub-directories, so row 1 really is the full-range
-validation set while row 2 is the box one. The rows are therefore NOT
+Row 1 uses all 1000 test catalogues (validation_{quijote,mock}_box_Om0-1_s80-1,
+i.e. no parameter cut); row 2 uses its own validation_quijote (blue, "Quijote")
+and validation_mock (red, "Emulator"), the 560 catalogues in the box. So row 1
+is the full-range validation set while row 2 is the box one. The rows are therefore NOT
 evaluated on the same test points: the prediction panels span different
 axis ranges by construction, and the coverage/TARP panels are each
 internally consistent but describe different priors. Read the comparison as
@@ -106,7 +106,11 @@ SAVE_DIR = os.path.dirname(os.path.abspath(__file__))
 KMAX  = "0.6"
 INFER_ROOT = "/u/yzhang116/NN/inference"
 
-# Row 1 is always Pk+Qk over the full prior.
+# Row 1 is always Pk+Qk over the full prior, validated on all 1000 test
+# catalogues (100 simulations x 10 HOD draws): the full-range ensemble
+# evaluated with no parameter cut by
+# bk_test/codes/range_sweep/eval_fullrange_ensemble_on_boxes.py --box_index 3.
+ROW1_VSUFFIX = "_box_Om0-1_s80-1"
 ROW1 = ("Pk+Qk (full range)",
         rf"$P_\ell(k_{{\rm max}}={KMAX})+Q_0$, trained on the full prior range",
         join(INFER_ROOT, "bk_test", "ilias_runs",
@@ -165,21 +169,47 @@ def compute_ranks(samples, theta_true):
     return (samples < theta_true[None, ...]).sum(axis=0)
 
 
-def bootstrap_coverage_band(ranks, n_boot=1000, percentiles=(2.5, 16, 84, 97.5), seed=None):
+def simulation_groups(theta_true):
+    """Integer simulation id per test catalogue.
+
+    The ten galaxy catalogues of one simulation (different HOD draws) share
+    its cosmology, and every test simulation has a distinct cosmology, so
+    grouping rows by their true (Omega_m, sigma_8) recovers the simulation.
+    """
+    _, inv = np.unique(np.round(theta_true, 10), axis=0, return_inverse=True)
+    return inv.ravel()
+
+
+def _resample_idx(rng, n, groups):
+    """Bootstrap row indices: individual rows if groups is None, otherwise
+    whole groups (all rows of each drawn group kept together)."""
+    if groups is None:
+        return rng.integers(0, n, size=n)
+    ids = np.unique(groups)
+    members = [np.flatnonzero(groups == g) for g in ids]
+    pick = rng.integers(0, len(ids), size=len(ids))
+    return np.concatenate([members[k] for k in pick])
+
+
+def bootstrap_coverage_band(ranks, n_boot=1000, percentiles=(2.5, 16, 84, 97.5), seed=None,
+                            groups=None):
     """Bootstrap uncertainty band for this curve's own sorted-rank ECDF.
 
-    Resamples `ranks` with replacement n_boot times and applies the same
-    sort + normalise-by-max transform used to draw the curve itself, then
-    takes percentiles across replicates at each grid position. Default
-    percentiles give the 1-sigma (16/84) and 2-sigma (2.5/97.5) intervals,
-    matching draw_tarp's mean +/- 1,2 std bands.
+    With groups=None each test catalogue is resampled independently. With
+    groups (one simulation id per catalogue) whole simulations are resampled,
+    each contributing all of its catalogues; a replicate can then have a
+    different length, so its sorted, normalised ranks are interpolated onto
+    the curve's own ECDF grid before taking percentiles.
     """
     rng = np.random.default_rng(seed)
     ranks = np.asarray(ranks)
     ndata = len(ranks)
-    idx = rng.integers(0, ndata, size=(n_boot, ndata))
-    boots = np.sort(ranks[idx], axis=1).astype(float)
-    boots /= boots[:, -1:]
+    grid = np.linspace(0, 1, ndata)
+    boots = np.empty((n_boot, ndata))
+    for b in range(n_boot):
+        r = np.sort(ranks[_resample_idx(rng, ndata, groups)]).astype(float)
+        r /= r[-1]
+        boots[b] = np.interp(grid, np.linspace(0, 1, len(r)), r)
     return np.percentile(boots, percentiles, axis=0)   # (4, ndata)
 
 
@@ -246,11 +276,12 @@ def draw_coverage(ax, series, label, show_legend=False, n_boot=1000, band_seed=4
 
     ax.plot(cdf, cdf, color="0.2", lw=0.9, ls="--", zorder=2)
 
-    for si, (ranks, name, color) in enumerate(series):
+    for si, (ranks, name, color, *grp) in enumerate(series):
         xr = np.sort(ranks)
         xr = xr / xr[-1]   # normalise to [0, 1]
         series_cdf = np.linspace(0, 1, len(ranks))   # own length, may differ across series
-        bands = bootstrap_coverage_band(ranks, n_boot=n_boot, seed=band_seed + si)
+        bands = bootstrap_coverage_band(ranks, n_boot=n_boot, seed=band_seed + si,
+                                        groups=grp[0] if grp else None)
         ax.fill_betweenx(series_cdf, bands[0], bands[3], color=color, alpha=0.15,
                          zorder=1, edgecolor="none", linewidth=0)
         ax.fill_betweenx(series_cdf, bands[1], bands[2], color=color, alpha=0.3,
@@ -272,7 +303,8 @@ def draw_coverage(ax, series, label, show_legend=False, n_boot=1000, band_seed=4
 
 
 def draw_tarp(ax, samples, theta_true, references="random", metric="euclidean",
-              bootstrap=True, norm=True, num_alpha_bins=None, num_bootstrap=100):
+              bootstrap=True, norm=True, num_alpha_bins=None, num_bootstrap=100,
+              groups=None, seed=42):
     """TARP credibility plot (joint coverage across all parameters).
 
     Replicates ili.validation.metrics.PosteriorCoverage._plot_TARP.
@@ -283,13 +315,29 @@ def draw_tarp(ax, samples, theta_true, references="random", metric="euclidean",
     theta_true : (n_obs, n_params)
     """
     import tarp
-    ecp, alpha = tarp.get_tarp_coverage(
-        samples, theta_true,
-        references=references, metric=metric,
-        norm=norm, bootstrap=bootstrap,
-        num_alpha_bins=num_alpha_bins,
-        num_bootstrap=num_bootstrap,
-    )
+    if bootstrap and groups is not None:
+        # Same as tarp's own bootstrap, but resampling whole simulations
+        # (all of their catalogues) instead of individual catalogues.
+        rng = np.random.default_rng(seed)
+        n_obs = theta_true.shape[0]
+        nbins = num_alpha_bins or n_obs // 10
+        ecp = []
+        for _ in range(num_bootstrap):
+            idx = _resample_idx(rng, n_obs, groups)
+            e, alpha = tarp.get_tarp_coverage(
+                samples[:, idx, :], theta_true[idx],
+                references=references, metric=metric, norm=norm,
+                bootstrap=False, num_alpha_bins=nbins)
+            ecp.append(e)
+        ecp = np.array(ecp)
+    else:
+        ecp, alpha = tarp.get_tarp_coverage(
+            samples, theta_true,
+            references=references, metric=metric,
+            norm=norm, bootstrap=bootstrap,
+            num_alpha_bins=num_alpha_bins,
+            num_bootstrap=num_bootstrap,
+        )
 
     ax.plot([0, 1], [0, 1], color="0.2", lw=0.9, ls="--", zorder=2)
     if bootstrap:
@@ -324,7 +372,8 @@ def _unit_ticks(ax):
 
 # ── Main figure builder ───────────────────────────────────────────────────────
 
-def make_figure(datasets, outpath, include_tarp=True, tarp_kwargs=None, row_labels=None):
+def make_figure(datasets, outpath, include_tarp=True, tarp_kwargs=None, row_labels=None,
+                boot_unit="simulation"):
     """Build and save the MNRAS validation figure (4 panels, or 5 with TARP).
 
     One row is drawn per entry in `datasets`, sharing the same panel layout.
@@ -369,6 +418,11 @@ def make_figure(datasets, outpath, include_tarp=True, tarp_kwargs=None, row_labe
     for i, (samples, theta_true, mock) in enumerate(datasets):
         med, lo, hi = compute_predictions(samples)
         ranks = compute_ranks(samples, theta_true)   # (n_obs, n_params)
+        by_sim = boot_unit == "simulation"
+        groups = simulation_groups(theta_true) if by_sim else None
+        print(f"[bootstrap] row {i}: {len(theta_true)} catalogues from "
+              f"{len(np.unique(simulation_groups(theta_true)))} simulations; "
+              f"resampling {'simulations' if by_sim else 'catalogues'}")
         row = axes[i]
 
         for j, ax in enumerate(row[:2]):
@@ -377,16 +431,17 @@ def make_figure(datasets, outpath, include_tarp=True, tarp_kwargs=None, row_labe
 
         if mock is not None:
             mock_ranks = compute_ranks(*mock)   # (n_obs, n_params)
+            mock_groups = simulation_groups(mock[1]) if by_sim else None
 
         for j, ax in enumerate(row[2:4]):
-            series = [(ranks[:, j], "Quijote" if mock is not None else None, C_QUIJOTE)]
+            series = [(ranks[:, j], "Quijote" if mock is not None else None, C_QUIJOTE, groups)]
             if mock is not None:
-                series.append((mock_ranks[:, j], "Emulator", C_EMULATOR))
+                series.append((mock_ranks[:, j], "Emulator", C_EMULATOR, mock_groups))
             draw_coverage(ax, series, PARAM_LABELS[j], ylabel=(j == 0),
                           xlabel=(j == 0))
 
         if include_tarp:
-            draw_tarp(row[4], samples, theta_true, **(tarp_kwargs or {}))
+            draw_tarp(row[4], samples, theta_true, groups=groups, **(tarp_kwargs or {}))
 
         for ax in row:
             ax.text(0.05, 0.95, f"({chr(97 + letter)})",
@@ -438,10 +493,10 @@ def make_figure(datasets, outpath, include_tarp=True, tarp_kwargs=None, row_labe
 
 # ── Loading ────────────────────────────────────────────────────────────────────
 
-def load_dataset(model_dir, seed=42, n_samples_cap=None):
+def load_dataset(model_dir, seed=42, n_samples_cap=None, vsuffix=""):
     """Load a (samples, theta_true, mock) triple from a run dir, using its
-    top-level validation_quijote and validation_mock directories."""
-    vdir = join(model_dir, "validation_quijote")
+    validation_quijote{vsuffix} and validation_mock{vsuffix} directories."""
+    vdir = join(model_dir, f"validation_quijote{vsuffix}")
     samples_path = join(vdir, "posterior_samples.npy")
     theta_path   = join(vdir, "theta_test.npy")
     if not os.path.exists(samples_path):
@@ -459,7 +514,7 @@ def load_dataset(model_dir, seed=42, n_samples_cap=None):
     print(f"[{vdir}] samples: {samples.shape}, theta_true: {theta_true.shape}")
 
     mock = None
-    mock_dir = join(dirname(vdir), "validation_mock")
+    mock_dir = join(dirname(vdir), f"validation_mock{vsuffix}")
     mock_samples_path = join(mock_dir, "posterior_samples.npy")
     mock_theta_path   = join(mock_dir, "theta_test.npy")
     if os.path.exists(mock_samples_path) and os.path.exists(mock_theta_path):
@@ -499,19 +554,27 @@ if __name__ == "__main__":
                              "test points. Default: no cap (use all available "
                              "test points).")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--boot_unit", choices=["simulation", "catalogue"], default="simulation",
+                        help="Bootstrap unit for the coverage and TARP bands: whole "
+                             "simulations (all ten HOD catalogues kept together) or "
+                             "individual catalogues. 'catalogue' adds _catboot to the "
+                             "default output name.")
     args = parser.parse_args()
 
     row_labels = []
     datasets = []
     key2, label2, dir2, default_name = ROW2_CHOICES[args.row2]
-    for key, label, model_dir in (ROW1, (key2, label2, dir2)):
+    for (key, label, model_dir), vsuffix in ((ROW1, ROW1_VSUFFIX), ((key2, label2, dir2), "")):
         if not os.path.isdir(model_dir):
             raise FileNotFoundError(f"{key}: model dir not found: {model_dir}")
         print(f"── {key}  {model_dir}")
         datasets.append(load_dataset(model_dir, seed=args.seed,
-                                     n_samples_cap=args.n_samples_cap))
+                                     n_samples_cap=args.n_samples_cap, vsuffix=vsuffix))
         row_labels.append(label)
 
+    if args.boot_unit == "catalogue":
+        default_name = default_name.replace(".pdf", "_catboot.pdf")
     out_path = args.out or join(SAVE_DIR, default_name)
 
-    make_figure(datasets, out_path, include_tarp=args.tarp, row_labels=row_labels)
+    make_figure(datasets, out_path, include_tarp=args.tarp, row_labels=row_labels,
+                boot_unit=args.boot_unit)
